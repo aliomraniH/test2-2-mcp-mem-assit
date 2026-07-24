@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from .exceptions import AuthenticationError, IdempotencyConflict, ValidationError
 
 MAX_SKEW_SECONDS = 300
+BUSY_TIMEOUT_MS = 5000
 
 _TIMESTAMP_RE = re.compile(r"\A[0-9]+\Z")
 _SIGNATURE_RE = re.compile(r"\Av1=([0-9a-fA-F]{64})\Z")
@@ -99,14 +100,30 @@ def project(stored, candidate):
     None); `candidate` is the applied event's projection view. Returns the new
     row to write, or None when the projection must not change.
 
-    Replacement rule: the candidate's (occurred_at_utc, event_id) ordering key
-    must be strictly greater than the stored one.
+    Replacement rules:
+    - upsert against a tombstone (sticky delete): version-gated resurrection.
+      The upsert applies only when both the tombstone's and the upsert's
+      source_version are non-null and the upsert's is strictly greater. This
+      gate replaces the timestamp comparison for this transition only, so a
+      version-greater upsert resurrects even with an older occurred_at.
+    - every other transition: the candidate's (occurred_at_utc, event_id)
+      ordering key must be strictly greater than the stored one.
     """
     if stored is not None:
-        stored_key = (stored["occurred_at_utc"], stored["event_id"])
-        candidate_key = (candidate["occurred_at_utc"], candidate["event_id"])
-        if candidate_key <= stored_key:
-            return None
+        if stored["is_deleted"] and candidate["event_type"] == "upsert":
+            stored_version = stored["source_version"]
+            candidate_version = candidate["source_version"]
+            if (
+                stored_version is None
+                or candidate_version is None
+                or candidate_version <= stored_version
+            ):
+                return None
+        else:
+            stored_key = (stored["occurred_at_utc"], stored["event_id"])
+            candidate_key = (candidate["occurred_at_utc"], candidate["event_id"])
+            if candidate_key <= stored_key:
+                return None
     is_delete = candidate["event_type"] == "delete"
     return {
         "tenant_id": candidate["tenant_id"],
@@ -129,6 +146,17 @@ class Ledger:
         self._now_fn = now_fn if now_fn is not None else time.time
         self._con = sqlite3.connect(db_path, isolation_level=None)
         self._con.row_factory = sqlite3.Row
+        # Bounded wait instead of an immediate "database is locked" when
+        # another connection holds the write lock.
+        self._con.execute("PRAGMA busy_timeout = %d" % BUSY_TIMEOUT_MS)
+        # WAL allows concurrent readers during writes; not every database
+        # supports it (e.g. :memory:), so record whatever mode we actually got.
+        self.journal_mode = self._con.execute(
+            "PRAGMA journal_mode = WAL"
+        ).fetchone()[0].lower()
+        self.busy_timeout_ms = self._con.execute(
+            "PRAGMA busy_timeout"
+        ).fetchone()[0]
 
     def close(self):
         self._con.close()
@@ -425,3 +453,155 @@ class Ledger:
     def event_count(self):
         """Total number of rows in the immutable event log."""
         return self._con.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+
+    # ------------------------------------------------------------- reconcile
+
+    @staticmethod
+    def _projection_view(row):
+        """Public view of a projection row for reconcile reports."""
+        if row is None:
+            return None
+        return {
+            "occurred_at_utc": row["occurred_at_utc"],
+            "event_id": row["event_id"],
+            "source_version": row["source_version"],
+            "is_deleted": bool(row["is_deleted"]),
+            "data": json.loads(row["data_canonical"])
+            if row["data_canonical"] is not None
+            else None,
+        }
+
+    def _replay_projections(self, tenant_id=None):
+        """Replay the immutable log through the shared projector.
+
+        Events are replayed in log insertion order (rowid ASC): with sticky
+        tombstones the final state is arrival-order dependent, so replaying in
+        timestamp order would not reproduce what ingest built.
+        """
+        query = (
+            "SELECT tenant_id, source, event_id, entity_id, event_type,"
+            " occurred_at_utc, source_version, data_canonical FROM events"
+        )
+        params = ()
+        if tenant_id is not None:
+            query += " WHERE tenant_id = ?"
+            params = (tenant_id,)
+        query += " ORDER BY rowid ASC"
+
+        expected = {}
+        for row in self._con.execute(query, params):
+            full_event = json.loads(row["data_canonical"])
+            candidate = {
+                "tenant_id": row["tenant_id"],
+                "source": row["source"],
+                "entity_id": row["entity_id"],
+                "event_id": row["event_id"],
+                "event_type": row["event_type"],
+                "occurred_at_utc": row["occurred_at_utc"],
+                "source_version": row["source_version"],
+                "data_canonical": canonical_json(full_event["data"]),
+            }
+            key = (row["tenant_id"], row["source"], row["entity_id"])
+            new_row = project(expected.get(key), candidate)
+            if new_row is not None:
+                expected[key] = new_row
+        return expected
+
+    _COMPARE_FIELDS = (
+        "occurred_at_utc",
+        "event_id",
+        "source_version",
+        "is_deleted",
+        "data_canonical",
+    )
+
+    def reconcile(self, tenant_id=None, repair=False):
+        """Report (and optionally repair) projection drift against the log.
+
+        Returns one item per drifted, missing, or orphaned projection, sorted
+        by (tenant_id, source, entity_id). With repair=True, only the reported
+        projections are fixed, in one transaction; a second dry run right
+        after returns an empty list.
+        """
+        expected = self._replay_projections(tenant_id)
+
+        query = (
+            "SELECT tenant_id, source, entity_id, occurred_at_utc, event_id,"
+            " source_version, is_deleted, data_canonical FROM projections"
+        )
+        params = ()
+        if tenant_id is not None:
+            query += " WHERE tenant_id = ?"
+            params = (tenant_id,)
+        stored_rows = {
+            (row["tenant_id"], row["source"], row["entity_id"]): dict(row)
+            for row in self._con.execute(query, params)
+        }
+
+        report = []
+        repairs = []
+        for key in sorted(set(expected) | set(stored_rows)):
+            exp = expected.get(key)
+            sto = stored_rows.get(key)
+            if exp is None:
+                reason = "orphan"
+            elif sto is None:
+                reason = "missing"
+            elif any(sto[field] != exp[field] for field in self._COMPARE_FIELDS):
+                reason = "drift"
+            else:
+                continue
+            report.append(
+                {
+                    "tenant_id": key[0],
+                    "source": key[1],
+                    "entity_id": key[2],
+                    "stored": self._projection_view(sto),
+                    "expected": self._projection_view(exp),
+                    "reason": reason,
+                }
+            )
+            repairs.append((key, exp))
+
+        if repair and report:
+            con = self._con
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                for key, exp in repairs:
+                    if exp is None:
+                        con.execute(
+                            "DELETE FROM projections WHERE tenant_id = ?"
+                            " AND source = ? AND entity_id = ?",
+                            key,
+                        )
+                    else:
+                        con.execute(
+                            """
+                            INSERT INTO projections (
+                                tenant_id, source, entity_id, occurred_at_utc,
+                                event_id, source_version, is_deleted, data_canonical
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT (tenant_id, source, entity_id) DO UPDATE SET
+                                occurred_at_utc = excluded.occurred_at_utc,
+                                event_id = excluded.event_id,
+                                source_version = excluded.source_version,
+                                is_deleted = excluded.is_deleted,
+                                data_canonical = excluded.data_canonical
+                            """,
+                            (
+                                exp["tenant_id"],
+                                exp["source"],
+                                exp["entity_id"],
+                                exp["occurred_at_utc"],
+                                exp["event_id"],
+                                exp["source_version"],
+                                exp["is_deleted"],
+                                exp["data_canonical"],
+                            ),
+                        )
+                con.execute("COMMIT")
+            except BaseException:
+                if con.in_transaction:
+                    con.execute("ROLLBACK")
+                raise
+        return report
